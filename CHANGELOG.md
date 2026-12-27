@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.1 — 2026-12-27
+
+- Declares DSH 0.4 support: `engines.dsh` is now
+  `^0.3.0-rc.1 || ^0.4.0-rc.1`, so DSH 0.4.0-rc.1 (and later 0.4.x) accepts the
+  plugin while the 0.3.x compatibility stays intact. No runtime change.
+
+## 0.4.0 — 2026-12-16
+
+- Trust handling rewritten (DSH 0.3): canonical authority validation, a check
+  that the live `connection.trustedHosts` array actually accepted each entry,
+  removal of only the entries this run added, and a diagnostic state
+  (`trust-rejected`) with the YAML snippet instead of publishing a URL the
+  `/api` fence would answer 403 to.
+- Retry `webServer.getOrigin()` until the listener is bound
+  (`localTargetOfWithRetry`).
+- The settings row shows the Host's failure reason and detail line.
+
 ## 0.3.1 — 2026-11-26
 
 - Manifest gains `repository`, `homepage` and `bugs`, so the npm page links back

@@ -1,21 +1,27 @@
 /**
- * dsh-tailnet-link — publish the DSH Web GUI on the tailnet and leave the
+ * dsh-tailscale-link — publish the DSH Web GUI on the tailnet and leave the
  * ready-to-open login URL in a local file.
  *
- * Everything here rides documented seams:
+ * Every step rides a documented DSH seam:
  *  - `tailscale serve` CLI for the route,
- *  - `connection.trustedHosts` for the `/api` fence,
+ *  - the live `connection.trustedHosts` array for the `/api` browser-trust fence,
  *  - `webserver/entry-url` for the official `?token=` login entry.
  *
- * It never forges session cookies, never patches `ws` or `clientModules`, and
- * never edits the Web bundle's rows.
+ * It never forges session cookies, never patches `ws` or `clientModules`, never
+ * edits the Web bundle's rows, and never writes the profile's configuration.
  */
 
 import { normalizeConfig } from './src/config.js'
 import { backendStateOf, classifyServe, dnsNameOf, readStatus, resolveBinary } from './src/tailscale.js'
-import { ensureServe, readExposes, releaseServe, servePlan, serveExposes } from './src/serve.js'
-import { addTrustedHost, removeTrustedHost } from './src/trust.js'
-import { localTargetOf, primaryUrlOf, tokenEntryUrl, tokenEntryUrlWithRetry } from './src/url.js'
+import { ensureServe, readExposes, releaseServe, servePlan } from './src/serve.js'
+import {
+  canonicalAuthority,
+  describeTrust,
+  ensureTrusted,
+  releaseTrusted,
+  trustedHostsSnippet,
+} from './src/trust.js'
+import { localTargetOfWithRetry, primaryUrlOf, tokenEntryUrl, tokenEntryUrlWithRetry } from './src/url.js'
 import { writeStateFiles } from './src/state.js'
 import { registerStateRoute } from './src/api.js'
 import { qrSvg } from './src/qr.js'
@@ -48,7 +54,7 @@ export function apply(ctx, config) {
   ctx.effect(() => () => {
     undo.disposed = true
     void teardown(ctx, normalized, undo, log)
-  }, 'dsh-tailnet-link: teardown')
+  }, 'dsh-tailscale-link: teardown')
 }
 
 /**
@@ -57,6 +63,8 @@ export function apply(ctx, config) {
  * @param {ReturnType<typeof normalizeConfig>} config - Normalized config.
  * @param {{trustedHosts: string[], createdPorts: number[], binary: string|undefined, disposed: boolean}} undo - Rollback record.
  * @param {{info: Function, warn: Function}} log - Logger.
+ * @param {(value: Record<string, unknown>) => void} publish - Store the latest record for the settings row.
+ * @param {{current: Record<string, unknown>|null, refresh: null|Function, api?: unknown}} box - Shared state box.
  * @returns {Promise<void>}
  */
 async function setup(ctx, config, undo, log, publish, box) {
@@ -84,7 +92,13 @@ async function setup(ctx, config, undo, log, publish, box) {
     }
 
     const authority = `${dnsName}:${String(config.httpsPort)}`
-    const target = localTargetOf(ctx.webServer)
+    const target = await localTargetOfWithRetry(ctx.webServer, config.timeoutMs)
+    if (target === undefined) {
+      publish({ ok: false, error: 'no-listener' })
+      log.warn('tailscale-link: 等不到本機 WebServer 綁定埠，跳過')
+      return
+    }
+
     if (config.manageServe) {
       // 443 is only touched when the short URL is explicitly wanted; announcing a
       // port-less URL without serving it is the bug this guard exists to prevent.
@@ -94,7 +108,10 @@ async function setup(ctx, config, undo, log, publish, box) {
         const route = await ensureServe({ binary, config, target, port, dnsName })
         if (route.kind === 'conflict') {
           log.warn(`dsh-tailscale-link: ${String(port)} 埠有別人的 Serve 路由（${route.reason ?? '未知原因'}），不覆蓋`)
-          if (port === config.httpsPort) return
+          if (port === config.httpsPort) {
+            publish({ ok: false, error: 'serve-conflict', detail: route.reason ?? null })
+            return
+          }
           continue
         }
         if (route.created) undo.createdPorts.push(port)
@@ -102,16 +119,25 @@ async function setup(ctx, config, undo, log, publish, box) {
       }
     }
 
-    const addedHosts = []
+    const bareUrl = config.alsoBareHost ? `https://${dnsName}/` : null
+    // Trust is widened only for an authority this instance really serves: the
+    // exact `host:port`, plus the port-less host once 443 proxies us.
+    const bareServed = bareUrl !== null
+      && await readExposes({ binary, config, port: 443, target, dnsName })
     if (config.trustAuthority) {
-      if (addTrustedHost(ctx, authority)) addedHosts.push(authority)
-      // A bare entry matches any port; it is only useful once 443 serves this host.
-      if (config.alsoBareHost && addTrustedHost(ctx, dnsName)) addedHosts.push(dnsName)
-      undo.trustedHosts = addedHosts
+      const wanted = bareServed ? [authority, dnsName] : [authority]
+      const outcome = ensureTrusted(ctx, wanted)
+      undo.trustedHosts = outcome.added
+      if (!outcome.ok) {
+        reportTrustFailure(log, publish, outcome, wanted)
+        return
+      }
+      if (outcome.added.length > 0) {
+        log.info(`tailscale-link: 已把 ${outcome.added.join(', ')} 加入 connection.trustedHosts`)
+      }
     }
 
     const baseUrl = `https://${authority}/`
-    const bareUrl = config.alsoBareHost ? `https://${dnsName}/` : null
 
     /**
      * Recompute the token URLs from the current authorities and rewrite both files.
@@ -122,6 +148,16 @@ async function setup(ctx, config, undo, log, publish, box) {
       // Announce the port-less URL only when 443 really proxies this instance.
       const bareExposed = bareUrl !== null
         && await readExposes({ binary, config, port: 443, target, dnsName })
+      const wanted = config.trustAuthority
+        ? [authority, ...(bareExposed ? [dnsName] : [])]
+        : []
+      const trust = config.trustAuthority
+        ? describeTrust(ctx, wanted)
+        : { ok: true, trusted: [], missing: [], reason: null }
+      if (!trust.ok) {
+        reportTrustFailure(log, publish, trust, wanted)
+        return null
+      }
       const loginUrl = await tokenEntryUrlWithRetry(ctx, baseUrl)
       const bareLoginUrl = bareExposed ? await tokenEntryUrlWithRetry(ctx, bareUrl) : undefined
       if (bareUrl !== null && !bareExposed) {
@@ -139,6 +175,7 @@ async function setup(ctx, config, undo, log, publish, box) {
         bareLoginUrl: bareLoginUrl ?? null,
         bareExposed,
         serve: config.manageServe ? 'managed' : 'external',
+        trust: { ok: true, trusted: trust.trusted, missing: [] },
         apiRoute: box.api ?? { registered: false, reason: 'not-attempted' },
         updatedAt: new Date().toISOString(),
       }
@@ -156,6 +193,7 @@ async function setup(ctx, config, undo, log, publish, box) {
     if (undo.disposed) return
 
     const record = await build()
+    if (record === null) return
     if (record.tokenAvailable) {
       log.info(`tailscale-link: 已寫入 ${config.statePath} 與 ${config.textPath}`)
     } else {
@@ -168,6 +206,35 @@ async function setup(ctx, config, undo, log, publish, box) {
 }
 
 /**
+ * Publish a trust diagnostic instead of a URL the `/api` fence would answer 403 to.
+ * @param {{info: Function, warn: Function}} log - Logger.
+ * @param {(value: Record<string, unknown>) => void} publish - Record sink.
+ * @param {{ok: boolean, trusted?: string[], missing: string[], reason: string|null}} outcome - Trust outcome.
+ * @param {string[]} wanted - Authorities this run needs.
+ * @returns {void}
+ */
+function reportTrustFailure(log, publish, outcome, wanted) {
+  const entry = wanted.length > 0 ? wanted[0] : 'unknown'
+  const reason = outcome.reason ?? 'trust-missing'
+  publish({
+    ok: false,
+    error: 'trust-rejected',
+    detail: `${reason}: ${outcome.missing.join(', ')}`,
+    trust: {
+      ok: false,
+      trusted: outcome.trusted ?? [],
+      missing: outcome.missing,
+      reason,
+      instruction: trustedHostsSnippet(entry),
+    },
+  })
+  log.warn(
+    `tailscale-link: ${String(reason)}，無法讓 tailnet 網址通過 /api 來源檢查，因此不公告網址。`
+    + ` 需要的 trustedHosts 條目：${outcome.missing.join(', ')}`,
+  )
+}
+
+/**
  * Undo what this plugin created. Idempotent and never throws.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Plugin context.
  * @param {ReturnType<typeof normalizeConfig>} config - Normalized config.
@@ -177,10 +244,8 @@ async function setup(ctx, config, undo, log, publish, box) {
  */
 async function teardown(ctx, config, undo, log) {
   try {
-    while (undo.trustedHosts.length > 0) {
-      const authority = undo.trustedHosts.pop()
-      if (authority !== undefined) removeTrustedHost(ctx, authority)
-    }
+    releaseTrusted(ctx, undo.trustedHosts)
+    undo.trustedHosts = []
   } catch {
     /* 拆除期間 context 可能已失效 */
   }
@@ -201,10 +266,13 @@ export const internals = {
   normalizeConfig,
   classifyServe,
   servePlan,
-  serveExposes,
+  canonicalAuthority,
+  describeTrust,
+  ensureTrusted,
+  releaseTrusted,
   dnsNameOf,
   backendStateOf,
-  localTargetOf,
+  localTargetOfWithRetry,
   tokenEntryUrl,
   tokenEntryUrlWithRetry,
   primaryUrlOf,

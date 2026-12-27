@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
       loading: 'Reading…',
       starting: 'Not published yet',
       failed: 'Could not read the URL',
-      unreachable: 'The remote link is unavailable right now.',
+      notPublished: 'Not published',
       note: 'Scanning this signs a phone in. The link carries a login token, so do not show it in public.',
     }
     const zh = {
@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
       loading: '讀取中…',
       starting: '尚未發佈',
       failed: '讀不到網址',
-      unreachable: '目前沒有可用的遠端網址。',
+      notPublished: '尚未發佈',
       note: '掃描即可讓手機登入。這個連結帶著登入憑證，請勿在公開場合展示。',
     }
 
@@ -56,6 +56,11 @@ window.__ModuleLoader__.load({
       },
       muted: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' },
       error: { color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px' },
+      detail: {
+        width: '100%', margin: 0, color: 'var(--dsw-alias-label-secondary)', fontSize: '11px',
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        wordBreak: 'break-word', lineHeight: 1.5,
+      },
       qrWrap: { width: '100%', display: 'flex', gap: '14px', alignItems: 'flex-start', padding: '2px 0 10px' },
       qrBox: {
         background: '#fff', padding: '8px', borderRadius: '10px', lineHeight: 0,
@@ -65,6 +70,22 @@ window.__ModuleLoader__.load({
         color: 'var(--dsw-alias-label-secondary)', fontSize: '12px',
         margin: 0, maxWidth: '260px', lineHeight: 1.55,
       },
+    }
+
+    /**
+     * Latest record the Host published, or the failure it reported.
+     * @param {unknown} data - Parsed state route body.
+     * @returns {{ready: boolean, error: string|null, detail: string|null}} Row status.
+     */
+    function statusOf(data) {
+      if (data === null || typeof data !== 'object') return { ready: false, error: null, detail: null }
+      const record = /** @type {Record<string, unknown>} */ (data)
+      if (record.ok === true && typeof record.primaryUrl === 'string') {
+        return { ready: true, error: null, detail: null }
+      }
+      const error = typeof record.error === 'string' ? record.error : null
+      const detail = typeof record.detail === 'string' ? record.detail : null
+      return { ready: false, error, detail }
     }
 
     /** One settings row: current URL, copy, and an opt-in QR. */
@@ -90,7 +111,7 @@ window.__ModuleLoader__.load({
         useEffect(() => () => { if (timer.current !== null) clearTimeout(timer.current) }, [])
 
         const data = state.status === 'ready' ? state.data : null
-        const ready = data !== null && data.ok === true
+        const { ready, error, detail } = statusOf(data)
         const url = ready ? data.primaryUrl : null
 
         const copy = async () => {
@@ -117,7 +138,9 @@ window.__ModuleLoader__.load({
           children.push(h('span', { key: 'failed', style: styles.error }, t('failed')))
           children.push(button(t('refresh'), load, { marginLeft: 'auto' }))
         } else if (!ready) {
-          children.push(h('span', { key: 'unavailable', style: styles.muted }, t('starting')))
+          children.push(h('span', {
+            key: 'unavailable', style: styles.error, title: error ?? undefined,
+          }, error === null ? t('starting') : `${t('notPublished')} (${error})`))
           children.push(button(t('refresh'), load, { marginLeft: 'auto' }))
         } else {
           children.push(h('span', {
@@ -129,6 +152,10 @@ window.__ModuleLoader__.load({
         }
 
         const rows = [h('div', { key: 'row', style: styles.row }, children)]
+
+        if (!ready && detail !== null) {
+          rows.push(h('p', { key: 'detail', style: styles.detail }, detail))
+        }
 
         if (showQr && ready && typeof data.qrSvg === 'string') {
           rows.push(h('div', { key: 'qr', style: styles.qrWrap }, [

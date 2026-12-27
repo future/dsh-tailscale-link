@@ -2,14 +2,18 @@
  * URL derivation.
  *
  * Two pieces: the loopback target this instance actually listens on, and the
- * official token login URL that DSH publishes through `webserver/entry-url`.
- * The token provider builds that URL from whatever base we pass in, so the
- * tailnet authority gets a link this host can serve — no cookie forging and no
- * private field access.
+ * official token login URL that DSH publishes through `webserver/entry-url`
+ * (signature `(baseUrl: string, entries: WebEntryUrl[])`, where each entry is
+ * `{ label, url, open }`). The token provider builds that URL from whatever base
+ * we pass in, so the tailnet authority gets a link this host can serve — no
+ * cookie forging and no private field access.
  */
 
 /**
  * Read the listener target this instance serves, as a loopback URL.
+ *
+ * `webServer.getOrigin()` throws before `listen` binds a port, and this plugin
+ * may activate before that point, so callers retry.
  * @param {{getOrigin: () => string}} webServer - Host web server service.
  * @returns {string} Target such as `http://127.0.0.1:3080`.
  */
@@ -19,6 +23,25 @@ export function localTargetOf(webServer) {
   const host = origin.hostname === '0.0.0.0' || origin.hostname === '::' ? '127.0.0.1' : origin.hostname
   const formatted = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
   return `http://${formatted}:${port}`
+}
+
+/**
+ * Retry {@link localTargetOf} until the listener answers or the budget is spent.
+ * @param {{getOrigin: () => string}} webServer - Host web server service.
+ * @param {number} [timeoutMs] - Total budget; each wait is capped at 250 ms.
+ * @returns {Promise<string|undefined>} The target, or `undefined` when never bound.
+ */
+export async function localTargetOfWithRetry(webServer, timeoutMs = 3000) {
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 15000) : 3000
+  const deadline = Date.now() + budget
+  for (;;) {
+    try {
+      return localTargetOf(webServer)
+    } catch {
+      if (Date.now() >= deadline) return undefined
+      await new Promise((resolve) => { setTimeout(resolve, 250) })
+    }
+  }
 }
 
 /**
@@ -48,7 +71,8 @@ export async function tokenEntryUrlWithRetry(ctx, baseUrl, options = {}) {
  *
  * The token provider answers with `<base>/?token=<launch token>`; other
  * contributors (for example a pairing UI) may answer with unrelated entries,
- * so the single-entry filter below is what identifies the token login.
+ * so the single-entry filter below is what identifies the token login. Entries
+ * are `WebEntryUrl` objects in DSH 0.3; plain `{ url }` objects still work.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Plugin context with `webServer`.
  * @param {string} baseUrl - Absolute base URL, ending in `/`.
  * @returns {string|undefined} The published token login URL.

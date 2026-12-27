@@ -14,7 +14,19 @@ import { serveExposes, expectedAuthorities } from '../src/serve.js'
 import { primaryUrlOf } from '../src/url.js'
 import { registerStateRoute, STATE_PATH } from '../src/api.js'
 
-const { classifyServe, servePlan, dnsNameOf, backendStateOf, localTargetOf, normalizeConfig, writeStateFiles } = internals
+const {
+  classifyServe,
+  servePlan,
+  dnsNameOf,
+  backendStateOf,
+  localTargetOfWithRetry,
+  normalizeConfig,
+  writeStateFiles,
+  canonicalAuthority,
+  describeTrust,
+  ensureTrusted,
+  releaseTrusted,
+} = internals
 
 // --- config -----------------------------------------------------------------
 const defaults = normalizeConfig(undefined)
@@ -75,9 +87,42 @@ const otherPort = {
 assert.equal(classifyServe(otherPort, 7259, target).kind, 'absent', 'another port is not our port')
 
 // --- listener target --------------------------------------------------------
-assert.equal(localTargetOf({ getOrigin: () => 'http://127.0.0.1:3080' }), 'http://127.0.0.1:3080')
-assert.equal(localTargetOf({ getOrigin: () => 'http://0.0.0.0:3080' }), 'http://127.0.0.1:3080')
-assert.equal(localTargetOf({ getOrigin: () => 'http://[::1]:3080' }), 'http://[::1]:3080')
+assert.equal(await localTargetOfWithRetry({ getOrigin: () => 'http://127.0.0.1:3080' }), 'http://127.0.0.1:3080')
+assert.equal(await localTargetOfWithRetry({ getOrigin: () => 'http://0.0.0.0:3080' }), 'http://127.0.0.1:3080')
+assert.equal(await localTargetOfWithRetry({ getOrigin: () => 'http://[::1]:3080' }), 'http://[::1]:3080')
+assert.equal(
+  await localTargetOfWithRetry({ getOrigin: () => { throw new Error('not bound yet') } }, 50),
+  undefined,
+  'a listener that never binds returns undefined instead of throwing',
+)
+
+// --- trust handling (DSH 0.3/0.4) -------------------------------------------
+assert.equal(canonicalAuthority('node.ts.net:7259'), 'node.ts.net:7259')
+assert.equal(canonicalAuthority('node.ts.net'), 'node.ts.net')
+assert.equal(canonicalAuthority('node.ts.net/path'), undefined, 'a path is not an authority')
+assert.equal(canonicalAuthority('node.ts.net:07259'), undefined, 'zero-padded ports are refused')
+assert.equal(canonicalAuthority(''), undefined)
+
+const trustList = []
+const trustCtx = { get: (name) => (name === 'connection' ? { trustedHosts: trustList } : undefined) }
+const initialTrust = describeTrust(trustCtx, ['node.ts.net:7259'])
+assert.equal(initialTrust.ok, false)
+assert.deepEqual(initialTrust.missing, ['node.ts.net:7259'])
+
+const added = ensureTrusted(trustCtx, ['node.ts.net:7259', 'node.ts.net'])
+assert.equal(added.ok, true)
+assert.deepEqual(added.added, ['node.ts.net:7259', 'node.ts.net'])
+assert.equal(describeTrust(trustCtx, ['NODE.ts.net']).ok, true, 'matching is case-insensitive')
+
+const already = ensureTrusted(trustCtx, ['node.ts.net:7259'])
+assert.deepEqual(already.added, [], 'an existing entry is not added twice')
+
+releaseTrusted(trustCtx, added.added)
+assert.deepEqual(trustList, [], 'teardown removes only what this run added')
+
+const noArray = ensureTrusted({ get: () => ({}) }, ['node.ts.net:7259'])
+assert.equal(noArray.ok, false)
+assert.equal(noArray.reason, 'no-trusted-hosts-array')
 
 // --- state files ------------------------------------------------------------
 const dir = await mkdtemp(join(tmpdir(), 'tailnet-link-'))

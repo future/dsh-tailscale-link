@@ -1,4 +1,4 @@
-# Tailnet login link
+# Tailscale login link
 
 Publishes this Host on the tailnet and leaves the URL that actually signs a new
 browser in — token included — in two owner-only files.
@@ -9,19 +9,21 @@ On activation, in this order:
 
 1. Reads the node identity: `tailscale status --json` → `Self.DNSName`, and
    requires `BackendState: Running`.
-2. Publishes the loopback target (`webServer.getOrigin()`) on
-   `httpsPort` with `tailscale serve --bg --https=<port> <target>`. An existing
-   route that already proxies this instance is reused untouched; a route that
-   proxies another loopback port is replaced; a foreign handler is never
-   overwritten.
-3. Adds `<dnsName>:<httpsPort>` to the live `connection.trustedHosts` array, so
-   the `/api` fence admits that authority. With `alsoBareHost` it also adds the
-   bare `<dnsName>`, whose entry matches every port and therefore makes the
-   port-less URL usable.
-4. Asks the `webserver/entry-url` contributors for the login entry of
-   `https://<authority>/` (and of `https://<dnsName>/` when `alsoBareHost`) and
-   takes each published `?token=` URL.
-5. Writes both files `0600`:
+2. Resolves the loopback target (`webServer.getOrigin()`), retrying until the
+   listener is bound — `getOrigin()` throws before `listen`, and this row can
+   activate first.
+3. Publishes that target on `httpsPort` with
+   `tailscale serve --bg --https=<port> <target>`. An existing route that already
+   proxies this instance is reused untouched; a route that proxies another
+   loopback port is replaced; a foreign handler is never overwritten.
+4. Adds `<dnsName>:<httpsPort>` to the live `connection.trustedHosts` array, so
+   the `/api` browser-trust fence admits that authority. With `alsoBareHost` it
+   also adds the bare `<dnsName>`, whose entry matches every port — but only once
+   443 really proxies this instance.
+5. Asks the `webserver/entry-url` contributors for the login entry of
+   `https://<authority>/` (and of `https://<dnsName>/`) and takes each published
+   `?token=` URL.
+6. Writes both files `0600`:
 
 ```json
 {
@@ -34,20 +36,53 @@ On activation, in this order:
   "bareUrl": "https://host.tailnet.ts.net/",
   "bareLoginUrl": "https://host.tailnet.ts.net/?token=…",
   "primaryUrl": "https://host.tailnet.ts.net/?token=…",
+  "bareExposed": true,
   "serve": "managed",
-  "updatedAt": "2026-11-26T12:00:00.000Z"
+  "trust": { "ok": true, "trusted": ["host.tailnet.ts.net:7259", "host.tailnet.ts.net"], "missing": [] },
+  "apiRoute": { "registered": true },
+  "updatedAt": "2026-12-13T12:00:00.000Z"
 }
 ```
 
 `~/.dsh/tailnet-url.txt` holds only `primaryUrl` — the port-less login URL when
 `alsoBareHost` produced one, otherwise `loginUrl`.
 
+## The `/api` fence (DSH 0.3)
+
+A request to the shared `/api` channel passes `isTrustedApiRequest` before any
+credential check. Its `Host` must be loopback, the listener's bind IP literal, or
+an entry of `connection.trustedHosts` (`host:port` exact, `host` for any port).
+A tailnet authority is none of the first two.
+
+DSH 0.3 seeds that list from the `connection` row's `config.trustedHosts` when the
+row activates and re-reads the array on **every** request, so mutating the live
+array is enough — no Connection reload, no profile edit, no restart. Entries are
+validated with the same canonical rule the Host applies (`host` or `host:port`
+that survives WHATWG parsing unchanged); a non-canonical typo becomes a
+diagnostic instead of a silently broadened grant.
+
+When a Host does not expose that array (or exposes a frozen one), the plugin does
+**not** publish a URL the fence would answer 403 to. It reports
+`trust-rejected` with the entry it needs, and the settings row prints that entry
+plus the profile snippet:
+
+```yaml
+- id: connection
+  config:
+    trustedHosts: ['host.tailnet.ts.net:7259']
+```
+
+A patch replaces the matched row's whole `config`, so restate any settings the
+row already carried.
+
 ## Settings row and state route
 
 The Client half registers one row in `settings.general.item` (`id`:
-`dsh-tailscale-link`, order 96). It renders its own label, the current URL, a
-**Copy** action through `navigator.clipboard`, and an opt-in **Show QR** action;
-nothing is shown until the row is expanded, because the QR encodes a credential.
+`@sparkfuture/dsh-tailscale-link`, order 96). It renders its own label, the
+current URL, a **Copy** action through `navigator.clipboard`, and an opt-in
+**Show QR** action; nothing is shown until the row is expanded, because the QR
+encodes a credential. When the Host published nothing, the row shows the reason
+and the diagnostic line.
 
 The row reads `GET /api/dsh-tailscale-link/state`, registered with
 `connection.fetch.register` (an exact route on the shared `/api` channel).
@@ -55,12 +90,11 @@ That channel already applies this Host's origin fence and cookie
 authentication, and only owner Peers reach an exact Fetch route; registering an
 exact `/api/...` route on `webServer` would instead shadow the whole `/api`
 prefix. The response is `{ status, ok, url, loginUrl, primaryUrl, bareUrl,
-bareLoginUrl, updatedAt, qrSvg }`, with `cache-control: no-store`.
+bareLoginUrl, trust, updatedAt, qrSvg }`, with `cache-control: no-store`.
 
 `qrSvg` is produced host-side from `qrcode-generator` (byte mode, ECC level M)
 as one SVG path per dark module with an explicit white background and a
-four-module quiet zone. Verified by round trip: rasterizing the matrix and
-decoding it with `jsQR` returns the identical URL.
+four-module quiet zone.
 
 ## Advertised URL invariant
 
@@ -88,7 +122,7 @@ on exit. The files are rewritten from `tailscale status --json` on every
 activation, so a rename shows up in `url`/`loginUrl` after the next start or
 recomposition.
 
-On unload it removes the trusted host it added and withdraws the Serve route
+On unload it removes the trusted hosts it added and withdraws the Serve route
 only when this plugin created it.
 
 ## Config
@@ -98,7 +132,7 @@ only when this plugin created it.
 | `enabled` | `true` | Row switch. |
 | `httpsPort` | `7259` | HTTPS port the Serve route publishes; also the port in the authority. |
 | `manageServe` | `true` | Publish the Serve route. `false` when another tool owns it. |
-| `trustAuthority` | `true` | Add the authority to `connection.trustedHosts`. |
+| `trustAuthority` | `true` | Add the authority to the live `connection.trustedHosts` array. |
 | `alsoBareHost` | `false` | Also trust the bare `<dnsName>` and publish the port-less login URL — but only when 443 actually proxies this instance. |
 | `serveBareHostPort` | `false` | Publish (and withdraw) a 443 route for this instance, so the port-less URL is available. Refuses to overwrite a foreign handler. |
 | `binaryPath` | `null` | Explicit `tailscale` executable; otherwise `PATH`. |
@@ -109,13 +143,19 @@ only when this plugin created it.
 ## How it stays compatible
 
 - The route goes through the `tailscale` CLI, not Tailscale's state files.
-- The login URL comes from DSH's own token provider via `webserver/entry-url`
-  (the same call `@deepseek-ai/dsh-client-remote-connection` makes), so the
-  browser receives DSH's normal session cookie. No cookie is forged here.
+- The login URL comes from DSH's own token provider via `webserver/entry-url`, so
+  the browser receives DSH's normal session cookie. No cookie is forged here.
 - Nothing patches `ws`, `clientModules`, or the Web bundle's rows.
+- `connection.fetch.register`, `webServer.getOrigin`, `webserver/entry-url`, the
+  `settings.general.item` slot and `ctx.locale.register`/`bind` are all public
+  DSH 0.3 surfaces.
 
 ## Limits
 
+- `connection.trustedHosts` itself is not part of the published 0.3 `connection`
+  service contract. If a future release stops exposing the array, the plugin
+  reports `trust-rejected` instead of publishing a dead link; the profile
+  `trustedHosts` snippet in the row is the manual fallback.
 - The token is process-scoped: the files are rewritten on every Host start, so
   a URL copied from an older process stops working. The session cookie it mints
   stays valid for the provider's configured lifetime (30 days by default), so a
